@@ -53,8 +53,9 @@ func TestFileSystemConcurrentRead(t *testing.T) {
 				t.Fatalf("need at least 2 regular files, found %d", len(names))
 			}
 
-			// Every Open walks from the root inode, so sample files evenly
-			// across the tree to keep the test fast under -race.
+			// Concurrent Opens in different directories may each list their
+			// path again, so sample files evenly across the tree to keep the
+			// test fast under -race.
 			const maxFiles = 16
 			sort.Strings(names)
 			step := (len(names) + maxFiles - 1) / maxFiles

@@ -565,8 +565,7 @@ func (xfs *FileSystem) ParseInode(ino uint64) (*Inode, error) {
 
 	// A free inode keeps a stale data fork, which says nothing about any file.
 	// Logging here, before the inode is cached, keeps the message to once per
-	// inode when a cache is in use, although directories are listed again on
-	// every path lookup.
+	// inode when a cache is in use, even when a directory is listed again.
 	if inode.inodeCore.isFree() {
 		log.Logger.Debugf("inode %d is free; its data fork is not parsed", ino)
 		xfs.cache.Add(inodeCacheKey(ino), inode)
