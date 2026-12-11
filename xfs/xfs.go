@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/xerrors"
@@ -37,6 +38,21 @@ type FileSystem struct {
 	AGs       []AG
 
 	cache Cache[string, any]
+
+	// dirs holds the directories on the path resolved last, from the root
+	// down, so that resolving a path lists only the directories after the
+	// part it shares with that path. fs.WalkDir resolves a directory right
+	// after its parent, so each directory is listed once in a walk.
+	dirsMu sync.Mutex
+	dirs   []*dirLevel
+}
+
+// dirLevel is a directory on a resolved path. It is never modified once
+// built, so it may be used after dirs no longer holds it.
+type dirLevel struct {
+	// name is the path element of the directory, or "" for the root.
+	name      string
+	fileInfos []FileInfo
 }
 
 func Check(r io.Reader) bool {
@@ -148,12 +164,12 @@ func (xfs *FileSystem) newFile(dirEntry dirEntry) (*File, error) {
 	}, nil
 }
 
-func (xfs *FileSystem) ReadDir(name string) ([]fs.DirEntry, error) {
-	const op = "read directory"
+const readDirOp = "read directory"
 
+func (xfs *FileSystem) ReadDir(name string) ([]fs.DirEntry, error) {
 	dirEntries, err := xfs.readDirEntry(name)
 	if err != nil {
-		return nil, xfs.wrapError(op, name, err)
+		return nil, xfs.wrapError(readDirOp, name, err)
 	}
 	return dirEntries, nil
 }
@@ -173,13 +189,17 @@ func (xfs *FileSystem) ReadDirInfo(name string) (fs.FileInfo, error) {
 	name = strings.TrimRight(name, string(filepath.Separator))
 
 	dirs, dir := path.Split(name)
-	dirEntries, err := xfs.readDirEntry(dirs)
+	parent, err := xfs.resolveDir(dirs)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to read dir entry: %w", err)
 	}
-	for _, entry := range dirEntries {
-		if entry.Name() == strings.Trim(dir, string(filepath.Separator)) {
-			return entry.Info()
+	dir = strings.Trim(dir, string(filepath.Separator))
+	for _, fileInfo := range parent.fileInfos {
+		if isDotEntry(fileInfo.Name()) {
+			continue
+		}
+		if fileInfo.Name() == dir {
+			return fileInfo, nil
 		}
 	}
 
@@ -220,25 +240,26 @@ func (xfs *FileSystem) Open(name string) (fs.File, error) {
 	}
 
 	dirName, fileName := filepath.Split(name)
-	dirEntries, err := xfs.ReadDir(dirName)
+	dir, err := xfs.resolveDir(dirName)
 	if err != nil {
-		return nil, xfs.wrapError(op, name, xerrors.Errorf("railed to read directory: %w", err))
+		err = xfs.wrapError(readDirOp, dirName, err)
+		return nil, xfs.wrapError(op, name, xerrors.Errorf("failed to read directory: %w", err))
 	}
 
-	for _, entry := range dirEntries {
-		if !entry.IsDir() && entry.Name() == fileName {
-			if dir, ok := entry.(dirEntry); ok {
-				if dir.Type()&fs.ModeSymlink != 0 {
-					return nil, ErrOpenSymlink
-				}
-
-				f, err := xfs.newFile(dir)
-				if err != nil {
-					return nil, xerrors.Errorf("failed to new file: %w", err)
-				}
-
-				return f, nil
+	// "." and ".." are directories, so the IsDir check also skips them.
+	for _, fileInfo := range dir.fileInfos {
+		if !fileInfo.IsDir() && fileInfo.Name() == fileName {
+			entry := dirEntry{fileInfo}
+			if entry.Type()&fs.ModeSymlink != 0 {
+				return nil, ErrOpenSymlink
 			}
+
+			f, err := xfs.newFile(entry)
+			if err != nil {
+				return nil, xerrors.Errorf("failed to new file: %w", err)
+			}
+
+			return f, nil
 		}
 	}
 	return nil, fs.ErrNotExist
@@ -304,6 +325,96 @@ func (xfs *FileSystem) readAt(offset int64, size int) ([]byte, error) {
 }
 
 func (xfs *FileSystem) readDirEntry(name string) ([]fs.DirEntry, error) {
+	dir, err := xfs.resolveDir(name)
+	if err != nil {
+		return nil, err
+	}
+
+	// Build a new slice for each call, so that a caller changing it does not
+	// change the entries that later calls see.
+	var dirEntries []fs.DirEntry
+	for _, fileInfo := range dir.fileInfos {
+		// Skip current directory and parent directory
+		// infinit loop in walkDir
+		if isDotEntry(fileInfo.Name()) {
+			continue
+		}
+
+		dirEntries = append(dirEntries, dirEntry{fileInfo})
+	}
+	return dirEntries, nil
+}
+
+func isDotEntry(name string) bool {
+	return name == "." || name == ".."
+}
+
+// resolveDir lists the directory name and the directories on its path. It
+// reuses the directories it shares with the path resolved last, and lists
+// the rest.
+func (xfs *FileSystem) resolveDir(name string) (*dirLevel, error) {
+	elems := strings.Split(strings.Trim(filepath.Clean(name), string(filepath.Separator)), string(filepath.Separator))
+	// when dir string is empty ("", "."), that is root directory
+	if len(elems) == 1 && (elems[0] == "" || elems[0] == ".") {
+		elems = nil
+	}
+
+	xfs.dirsMu.Lock()
+	last := xfs.dirs
+	xfs.dirsMu.Unlock()
+
+	// levels[0] is the root and levels[i] is elems[i-1].
+	levels := make([]*dirLevel, 0, len(elems)+1)
+	if len(last) > 0 {
+		levels = append(levels, last[0])
+	} else {
+		root, err := xfs.listRootDir()
+		if err != nil {
+			return nil, err
+		}
+		levels = append(levels, root)
+	}
+
+	listed := false
+	for i, elem := range elems {
+		if !listed && i+1 < len(last) && last[i+1].name == elem {
+			levels = append(levels, last[i+1])
+			continue
+		}
+
+		var inode *Inode
+		for _, fileInfo := range levels[i].fileInfos {
+			if fileInfo.Name() == elem {
+				if !fileInfo.IsDir() {
+					return nil, xerrors.Errorf("%s is file, directory: %w", fileInfo.Name(), fs.ErrNotExist)
+				}
+				inode = fileInfo.inode
+				break
+			}
+		}
+		if inode == nil {
+			return nil, fs.ErrNotExist
+		}
+
+		fileInfos, err := xfs.listFileInfo(inode.inodeCore.Ino)
+		if err != nil {
+			return nil, xerrors.Errorf("failed to list directory entries inode: %d: %w", inode.inodeCore.Ino, err)
+		}
+		levels = append(levels, &dirLevel{name: elem, fileInfos: fileInfos})
+		listed = true
+	}
+
+	// Keep the deeper directories of the last path when name is one of its
+	// ancestors, as a walk goes back to an ancestor to open its files.
+	if listed || len(last) == 0 {
+		xfs.dirsMu.Lock()
+		xfs.dirs = levels
+		xfs.dirsMu.Unlock()
+	}
+	return levels[len(levels)-1], nil
+}
+
+func (xfs *FileSystem) listRootDir() (*dirLevel, error) {
 	inode, err := xfs.getRootInode()
 	if err != nil {
 		return nil, xerrors.Errorf("failed to get root inode: %w", err)
@@ -313,47 +424,7 @@ func (xfs *FileSystem) readDirEntry(name string) ([]fs.DirEntry, error) {
 	if err != nil {
 		return nil, xerrors.Errorf("failed to list root inode directory entries: %w", err)
 	}
-
-	currentInode := inode
-	dirs := strings.Split(strings.Trim(filepath.Clean(name), string(filepath.Separator)), string(filepath.Separator))
-	for i, dir := range dirs {
-		found := false
-		for _, fileInfo := range fileInfos {
-			if fileInfo.Name() == dir {
-				if !fileInfo.IsDir() {
-					return nil, xerrors.Errorf("%s is file, directory: %w", fileInfo.Name(), fs.ErrNotExist)
-				}
-				found = true
-				currentInode = fileInfo.inode
-				break
-			}
-		}
-		// when dir string is empty ("", "."), that is root directory
-		if !found && (dir != "" && dir != ".") {
-			return nil, fs.ErrNotExist
-		}
-
-		fileInfos, err = xfs.listFileInfo(currentInode.inodeCore.Ino)
-		if err != nil {
-			return nil, xerrors.Errorf("failed to list directory entries inode: %d: %w", currentInode.inodeCore.Ino, err)
-		}
-
-		// list last directory
-		if i == len(dirs)-1 {
-			var dirEntries []fs.DirEntry
-			for _, fileInfo := range fileInfos {
-				// Skip current directory and parent directory
-				// infinit loop in walkDir
-				if fileInfo.Name() == "." || fileInfo.Name() == ".." {
-					continue
-				}
-
-				dirEntries = append(dirEntries, dirEntry{fileInfo})
-			}
-			return dirEntries, nil
-		}
-	}
-	return nil, fs.ErrNotExist
+	return &dirLevel{fileInfos: fileInfos}, nil
 }
 
 func (xfs *FileSystem) listFileInfo(ino uint64) ([]FileInfo, error) {
